@@ -1,8 +1,10 @@
 import { google } from "googleapis";
 import { EmissionResult, SheetRow, SubmissionInput } from "./types";
+import { supabase } from "./supabase";
 
 const SHEET_ID = process.env.GOOGLE_SHEET_ID;
 const TAB_NAME = process.env.GOOGLE_SHEET_TAB_NAME || "Submissions";
+const USE_SUPABASE = !!(process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL);
 
 // Columns, in order, as they appear in the sheet.
 const HEADER_ROW = [
@@ -43,6 +45,11 @@ function getSheetsClient() {
  * Safe to call on every request — it's a cheap check.
  */
 export async function ensureSheetReady(): Promise<void> {
+  if (USE_SUPABASE) {
+    // For Supabase there's nothing to do at runtime; user should run the SQL to create tables.
+    return;
+  }
+
   if (!SHEET_ID) {
     throw new Error("Missing GOOGLE_SHEET_ID. Check your .env.local file — see README.md.");
   }
@@ -79,6 +86,7 @@ export async function ensureSheetReady(): Promise<void> {
 
 /** Ensures a specific tab exists */
 export async function ensureSpecificSheetReady(tabName: string): Promise<void> {
+  if (USE_SUPABASE) return;
   if (!tabName || !SHEET_ID) return;
 
   const sheets = getSheetsClient();
@@ -97,12 +105,26 @@ export async function ensureSpecificSheetReady(tabName: string): Promise<void> {
   }
 }
 
-/** Appends one new submission row to the sheet. */
+/** Appends one new submission row to the sheet or Supabase. */
 export async function appendSubmission(
   input: SubmissionInput,
   result: EmissionResult,
   timestamp: string
 ): Promise<void> {
+  if (USE_SUPABASE && supabase) {
+    await supabase.from("submissions").insert({
+      timestamp,
+      name: input.name,
+      electricity_kwh: input.electricityKwh,
+      car_travel_km: input.carTravelKm,
+      bike_travel_km: input.bikeTravelKm,
+      flight_distance_km: input.flightDistanceKm,
+      lpg_usage_kg: input.lpgUsageKg,
+      total_emission_kg: result.totalEmissionKg,
+    });
+    return;
+  }
+
   const sheets = getSheetsClient();
   await ensureSheetReady();
 
@@ -126,11 +148,26 @@ export async function appendSubmission(
   });
 }
 
-/** Appends multiple submission rows to the sheet in a single batch. */
+/** Appends multiple submission rows to Supabase or the sheet in a single batch. */
 export async function appendSubmissionsBatch(
   rows: { input: SubmissionInput; result: EmissionResult; timestamp: string }[]
 ): Promise<void> {
   if (rows.length === 0) return;
+
+  if (USE_SUPABASE && supabase) {
+    const payload = rows.map(({ input, result, timestamp }) => ({
+      timestamp,
+      name: input.name,
+      electricity_kwh: input.electricityKwh,
+      car_travel_km: input.carTravelKm,
+      bike_travel_km: input.bikeTravelKm,
+      flight_distance_km: input.flightDistanceKm,
+      lpg_usage_kg: input.lpgUsageKg,
+      total_emission_kg: result.totalEmissionKg,
+    }));
+    await supabase.from("submissions").insert(payload);
+    return;
+  }
 
   const sheets = getSheetsClient();
   await ensureSheetReady();
@@ -157,6 +194,25 @@ export async function appendSubmissionsBatch(
 
 /** Fetches every past submission row for a given user, oldest first. */
 export async function getUserHistory(name: string): Promise<SheetRow[]> {
+  if (USE_SUPABASE && supabase) {
+    const { data } = await supabase
+      .from("submissions")
+      .select("timestamp,name,electricity_kwh,car_travel_km,bike_travel_km,flight_distance_km,lpg_usage_kg,total_emission_kg")
+      .ilike("name", name)
+      .order("timestamp", { ascending: true });
+
+    return (data || []).map((r: any): SheetRow => ({
+      timestamp: r.timestamp,
+      name: r.name,
+      electricityKwh: Number(r.electricity_kwh) || 0,
+      carTravelKm: Number(r.car_travel_km) || 0,
+      bikeTravelKm: Number(r.bike_travel_km) || 0,
+      flightDistanceKm: Number(r.flight_distance_km) || 0,
+      lpgUsageKg: Number(r.lpg_usage_kg) || 0,
+      totalEmissionKg: Number(r.total_emission_kg) || 0,
+    }));
+  }
+
   const sheets = getSheetsClient();
   await ensureSheetReady();
 
@@ -192,6 +248,19 @@ export async function getMostRecentPrevious(name: string): Promise<SheetRow | nu
 
 /** Fetches all unique user names from the sheet, alphabetically sorted. */
 export async function getAllUserNames(): Promise<string[]> {
+  if (USE_SUPABASE && supabase) {
+    const { data } = await supabase.from("submissions").select("name");
+    const nameMap = new Map<string, string>();
+    for (const row of data || []) {
+      const name = row.name;
+      if (!name) continue;
+      const trimmed = name.trim();
+      const lower = trimmed.toLowerCase();
+      if (!nameMap.has(lower)) nameMap.set(lower, trimmed);
+    }
+    return Array.from(nameMap.values()).sort((a, b) => a.localeCompare(b));
+  }
+
   const sheets = getSheetsClient();
   await ensureSheetReady();
 
@@ -240,6 +309,14 @@ export async function getDynamicTabRows(tabName: string): Promise<{ rowIndex: nu
     throw new Error("Tab name must be provided to getDynamicTabRows.");
   }
 
+  if (USE_SUPABASE && supabase) {
+    // Map tabName to a table name (simple sanitization)
+    const table = tabName.replace(/[^a-zA-Z0-9_]/g, "_").toLowerCase();
+    const { data } = await supabase.from(table).select("*");
+    if (!data) return [];
+    return (data as any[]).map((row, idx) => ({ rowIndex: idx + 1, data: row }));
+  }
+
   await ensureSpecificSheetReady(tabName);
 
   const sheets = getSheetsClient();
@@ -282,6 +359,11 @@ async function getOrAddSummaryColumnLetter(tabName: string): Promise<string> {
     throw new Error("Tab name must be provided to getOrAddSummaryColumnLetter.");
   }
 
+  if (USE_SUPABASE) {
+    // Not applicable for Supabase-backed tables
+    return "ai_summary";
+  }
+
   await ensureSpecificSheetReady(tabName);
 
   const sheets = getSheetsClient();
@@ -320,6 +402,13 @@ async function getOrAddSummaryColumnLetter(tabName: string): Promise<string> {
 export async function writeAiSummary(tabName: string, rowIndex: number, summaryText: string): Promise<void> {
   if (!tabName) {
     throw new Error("Tab name must be provided to writeAiSummary.");
+  }
+
+  if (USE_SUPABASE && supabase) {
+    const table = tabName.replace(/[^a-zA-Z0-9_]/g, "_").toLowerCase();
+    // upsert by rowIndex (assumes a column row_index exists)
+    await supabase.from(table).upsert({ row_index: rowIndex, ai_summary: summaryText }, { onConflict: "row_index" });
+    return;
   }
 
   const colLetter = await getOrAddSummaryColumnLetter(tabName);
